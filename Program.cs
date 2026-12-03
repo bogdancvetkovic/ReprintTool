@@ -19,6 +19,7 @@ class MainForm : Form
     readonly TextBox numbersBox = new() { Multiline = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical };
     readonly TextBox logBox = new() { Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical };
     readonly Button runButton = new() { Text = "Napravi reprint", Dock = DockStyle.Fill };
+    readonly CheckBox byNameBox = new() { Text = "Pretraga po nazivu fajla", AutoSize = true, Margin = new Padding(12, 6, 0, 0) };
 
     public MainForm()
     {
@@ -58,7 +59,7 @@ class MainForm : Form
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
-            Controls = { addFiles, addFolder, clear }
+            Controls = { addFiles, addFolder, clear, byNameBox }
         }, 0, 2);
 
         layout.Controls.Add(new Label
@@ -104,7 +105,10 @@ class MainForm : Form
 
     async void Run()
     {
-        var numbers = Regex.Matches(numbersBox.Text, @"\d+").Select(m => m.Value).Distinct().ToList();
+        bool byName = byNameBox.Checked;
+        var numbers = byName
+            ? Regex.Split(numbersBox.Text, @"[,;\s]+").Select(s => s.Trim()).Where(s => s.Length > 0).Distinct().ToList()
+            : Regex.Matches(numbersBox.Text, @"\d+").Select(m => m.Value).Distinct().ToList();
         var inputs = filesBox.Items.Cast<string>().ToList();
 
         if (inputs.Count == 0)
@@ -125,7 +129,7 @@ class MainForm : Form
 
         try
         {
-            var outPath = await Task.Run(() => Reprint.Create(inputs, numbers, progress));
+            var outPath = await Task.Run(() => Reprint.Create(inputs, numbers, progress, byName));
             if (outPath != null)
             {
                 Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{outPath}\"")
@@ -146,8 +150,70 @@ class MainForm : Form
 
 static class Reprint
 {
-    public static string? Create(List<string> inputs, List<string> numbers, IProgress<string> log)
+    static string? CreateByName(List<string> inputs, List<string> names, IProgress<string> log)
     {
+        var index = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var i in inputs)
+        {
+            if (Directory.Exists(i))
+            {
+                log.Report($"Čitam spisak fajlova iz {i}...");
+                foreach (var f in Directory.EnumerateFiles(i, "*.pdf"))
+                    index.TryAdd(Path.GetFileNameWithoutExtension(f), f);
+            }
+            else if (File.Exists(i))
+                index.TryAdd(Path.GetFileNameWithoutExtension(i), i);
+        }
+
+        var found = new List<(string Name, string File)>();
+        var notFound = new List<string>();
+        foreach (var n in names)
+        {
+            var key = n.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? n[..^4] : n;
+            if (index.TryGetValue(key, out var path)) found.Add((n, path));
+            else notFound.Add(n);
+        }
+
+        log.Report("");
+        foreach (var f in found)
+            log.Report($"{f.Name}  ->  {Path.GetFileName(f.File)}");
+        if (notFound.Count > 0)
+            log.Report($"NIJE PRONAĐENO: {string.Join(", ", notFound)}");
+
+        if (found.Count == 0)
+        {
+            log.Report("Nijedan fajl nije pronađen, PDF nije napravljen.");
+            return null;
+        }
+
+        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        var outPath = Path.Combine(desktop, $"reprint_{DateTime.Now:yyyyMMdd_HHmmss}.pdf");
+
+        var builder = new PdfDocumentBuilder();
+        var opened = new List<PigDoc>();
+        int pages = 0;
+        foreach (var f in found)
+        {
+            var src = PigDoc.Open(f.File);
+            opened.Add(src);
+            for (int p = 1; p <= src.NumberOfPages; p++)
+            {
+                builder.AddPage(src, p);
+                pages++;
+            }
+        }
+        File.WriteAllBytes(outPath, builder.Build());
+        foreach (var d in opened) d.Dispose();
+
+        log.Report("");
+        log.Report($"GOTOVO. Fajlova: {found.Count}, strana: {pages}");
+        log.Report($"Sačuvano na Desktopu: {Path.GetFileName(outPath)}");
+        return outPath;
+    }
+    public static string? Create(List<string> inputs, List<string> numbers, IProgress<string> log, bool byName = false)
+    {
+        if (byName) return CreateByName(inputs, numbers, log);
+
         var files = new List<string>();
         foreach (var i in inputs)
         {
