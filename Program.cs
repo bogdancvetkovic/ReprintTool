@@ -20,6 +20,7 @@ class MainForm : Form
     readonly TextBox logBox = new() { Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical };
     readonly Button runButton = new() { Text = "Napravi reprint", Dock = DockStyle.Fill };
     readonly CheckBox byNameBox = new() { Text = "Pretraga po nazivu fajla", AutoSize = true, Margin = new Padding(12, 6, 0, 0) };
+    readonly ComboBox pagesBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 400, Margin = new Padding(12, 3, 0, 0) };
 
     public MainForm()
     {
@@ -59,7 +60,7 @@ class MainForm : Form
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
-            Controls = { addFiles, addFolder, clear, byNameBox }
+            Controls = { addFiles, addFolder, clear, byNameBox, pagesBox }
         }, 0, 2);
 
         layout.Controls.Add(new Label
@@ -72,6 +73,15 @@ class MainForm : Form
         layout.Controls.Add(runButton, 0, 5);
         layout.Controls.Add(logBox, 0, 6);
         Controls.Add(layout);
+
+        pagesBox.Items.AddRange(new object[]
+{
+            "Samo pronađena strana",
+            "Pronađena + sledeća strana (broj je na prednjoj strani)",
+            "Prethodna + pronađena strana (broj je na poleđini)"
+});
+        pagesBox.SelectedIndex = 0;
+        byNameBox.CheckedChanged += (_, _) => pagesBox.Enabled = !byNameBox.Checked;
 
         filesBox.DragEnter += (_, e) =>
             e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true
@@ -106,6 +116,7 @@ class MainForm : Form
     async void Run()
     {
         bool byName = byNameBox.Checked;
+        int extraOffset = pagesBox.SelectedIndex switch { 1 => 1, 2 => -1, _ => 0 };
         var numbers = byName
             ? Regex.Split(numbersBox.Text, @"[,;\s]+").Select(s => s.Trim()).Where(s => s.Length > 0).Distinct().ToList()
             : Regex.Matches(numbersBox.Text, @"\d+").Select(m => m.Value).Distinct().ToList();
@@ -129,7 +140,7 @@ class MainForm : Form
 
         try
         {
-            var outPath = await Task.Run(() => Reprint.Create(inputs, numbers, progress, byName));
+            var outPath = await Task.Run(() => Reprint.Create(inputs, numbers, progress, byName, extraOffset));
             if (outPath != null)
             {
                 Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{outPath}\"")
@@ -210,7 +221,7 @@ static class Reprint
         log.Report($"Sačuvano na Desktopu: {Path.GetFileName(outPath)}");
         return outPath;
     }
-    public static string? Create(List<string> inputs, List<string> numbers, IProgress<string> log, bool byName = false)
+    public static string? Create(List<string> inputs, List<string> numbers, IProgress<string> log, bool byName = false, int extraOffset = 0)
     {
         if (byName) return CreateByName(inputs, numbers, log);
 
@@ -267,6 +278,8 @@ static class Reprint
 
         var opened = new Dictionary<string, PigDoc>();
         var builder = new PdfDocumentBuilder();
+        var added = new HashSet<(string File, int Page)>();
+        int total = 0;
         foreach (var h in ordered)
         {
             if (!opened.TryGetValue(h.File, out var src))
@@ -274,13 +287,31 @@ static class Reprint
                 src = PigDoc.Open(h.File);
                 opened[h.File] = src;
             }
-            builder.AddPage(src, h.Page);
+
+            var pagesToAdd = extraOffset switch
+            {
+                1 => new[] { h.Page, h.Page + 1 },
+                -1 => new[] { h.Page - 1, h.Page },
+                _ => new[] { h.Page }
+            };
+
+            foreach (var p in pagesToAdd)
+            {
+                if (p < 1 || p > src.NumberOfPages)
+                {
+                    log.Report($"  Upozorenje: {Path.GetFileName(h.File)} nema stranu {p}, preskačem.");
+                    continue;
+                }
+                if (extraOffset != 0 && !added.Add((h.File, p))) continue;
+                builder.AddPage(src, p);
+                total++;
+            }
         }
         File.WriteAllBytes(outPath, builder.Build());
         foreach (var d in opened.Values) d.Dispose();
 
         log.Report("");
-        log.Report($"GOTOVO. Strana u fajlu: {ordered.Count}");
+        log.Report($"GOTOVO. Strana u fajlu: {total}");
         log.Report($"Sačuvano na Desktopu: {Path.GetFileName(outPath)}");
         return outPath;
     }
